@@ -38,6 +38,16 @@ impl NativeDisplay for Display {
     }
 }
 
+// The backend owns native handles which Box<Context> cannot release by itself.
+// Keep it outside the handler so handler resources are dropped first, including
+// when a recoverable render panic unwinds back into the host application.
+struct OffscreenContext(Box<Context>);
+impl Drop for OffscreenContext {
+    fn drop(&mut self) {
+        self.0.cleanup_backend();
+    }
+}
+
 pub fn run<F>(conf: &Conf, create: F)
 where
     F: 'static + FnOnce(&mut Context) -> Box<dyn EventHandler>,
@@ -46,18 +56,18 @@ where
         size: (conf.window_width as f32, conf.window_height as f32),
         quit: false,
     });
-    let mut context = Box::new(Context::new(
+    let mut context = OffscreenContext(Box::new(Context::new(
         conf.platform.rendering_backend,
         false,
         None,
         (conf.window_width as u32, conf.window_height as u32),
-    ));
-    context.display = Some(display.as_mut() as *mut dyn NativeDisplay);
+    )));
+    context.0.display = Some(display.as_mut() as *mut dyn NativeDisplay);
     // The handler drops before the context; renderer caches must be explicitly
     // cleared while drawing, independently of platform TLS destructor ordering.
-    let mut handler = create(&mut context);
+    let mut handler = create(&mut context.0);
     while !display.quit {
-        handler.update(&mut context);
-        handler.draw(&mut context);
+        handler.update(&mut context.0);
+        handler.draw(&mut context.0);
     }
 }

@@ -771,27 +771,22 @@ impl VulkanContext {
     }
 
     pub fn cleanup(&mut self) {
-        self.drain_submissions();
-        // Join before destroying any handle the worker's device references.
+        // Joining the worker also releases queue ownership after a failed
+        // submit. Cleanup must continue if the driver has lost the device.
         self.submission.take();
         unsafe {
-            self.device.device_wait_idle().unwrap();
+            if let Err(error) = self.device.device_wait_idle() {
+                crate::diagnostic!(2, "Vulkan device wait during cleanup: {:?}", error);
+            }
             self.frame_active = false;
             self.recording = false;
             self.pass_open = false;
             self.frame_submitted = false;
             self.recorder.destroy(&self.device);
 
-            let passes = std::mem::take(&mut self.passes);
-            for pass in passes.iter().flatten() {
-                self.delete_texture(pass.color.texture as usize);
-                if let Some(depth) = pass.depth {
-                    self.delete_texture(depth.texture as usize);
-                }
-                if let Some(resolve) = pass.resolve {
-                    self.delete_texture(resolve.texture as usize);
-                }
-            }
+            // Render passes only reference textures. Destroy each owned texture
+            // once below, without submitting any more work after device idle.
+            self.passes.clear();
             for shader in self.shaders.drain(..) {
                 self.device.destroy_shader_module(shader.vertex, None);
                 self.device.destroy_shader_module(shader.fragment, None);
@@ -858,12 +853,16 @@ impl VulkanContext {
             for view in self.swapchain_image_views.drain(..) {
                 self.device.destroy_image_view(view, None);
             }
-            self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            if self.swapchain != vk::SwapchainKHR::null() {
+                self.swapchain_loader.destroy_swapchain(self.swapchain, None);
+            }
             if let Some(messenger) = self.debug_messenger {
                 self.debug_utils_loader.destroy_debug_utils_messenger(messenger, None);
             }
             self.device.destroy_device(None);
-            self.surface_loader.destroy_surface(self.surface, None);
+            if self.surface != vk::SurfaceKHR::null() {
+                self.surface_loader.destroy_surface(self.surface, None);
+            }
             self.instance.destroy_instance(None);
         }
     }
@@ -1293,6 +1292,13 @@ impl VulkanContext {
     }
 
     pub(crate) fn synchronize_resources(&mut self) {
+        if std::thread::panicking() {
+            // Resource owners can drop while unwinding a lost-device failure.
+            // Wait best-effort and never submit more commands during unwinding.
+            self.submission.take();
+            let _ = unsafe { self.device.device_wait_idle() };
+            return;
+        }
         self.drain_submissions();
         self.flush_recording();
         unsafe {
